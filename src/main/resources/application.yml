@@ -1,0 +1,40 @@
+spring:
+  application:
+    name: notification-gateway
+  datasource:
+    url: jdbc:h2:mem:notification;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: true
+
+server:
+  port: 8080
+
+notification:
+  worker:
+    poll-interval-ms: 2000
+    batch-size: 100
+    thread-pool-size: 20
+  retry:
+    base-delay-seconds: 10
+    max-delay-seconds: 3600
+    default-max-retries: 5
+  http-client:
+    connect-timeout-ms: 3000
+    read-timeout-ms: 5000
+
+# Mock supplier endpoint (WireMock-like built-in mock)
+mock:
+  enabled: true
+  port: 9090
