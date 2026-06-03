@@ -1,118 +1,158 @@
-# API Notification Gateway (MVP)
+# API 通知系统设计与实现
 
-一个内部服务，接收业务系统提交的外部 HTTP 通知请求，并尽可能可靠地投递到目标地址。
+## 1. 问题拆解与系统边界
 
-## 快速启动
+### 1.1 我对问题的理解
 
-### 前置条件
+题目的核心一句话：**业务系统不关心返回值，只要通知能可靠送达**。
 
-- JDK 17+
-- Maven 3.8+
+这意味着系统本质是一个**异步的、可靠的 HTTP 转发代理**——接收方给我一个 HTTP 请求描述，我负责把它投出去，失败了就重试，直到成功或彻底放弃。
 
-### 运行
+### 1.2 问题拆解
 
-```bash
-mvn spring-boot:run
+| # | 子问题 | 我的理解 |
+|---|--------|----------|
+| 1 | 接收 | 提供标准化 API，让多个业务系统统一接入 |
+| 2 | 持久化 | 提交即落盘，进程崩溃不丢消息 |
+| 3 | 投递 | 异步轮询 + HTTP 调用 |
+| 4 | 失败处理 | 指数退避重试 → 超限后进入死信 → 人工介入 |
+
+### 1.3 系统边界：做什么、不做什么
+
+| 本系统负责 | 明确不做 | 不做的原因 |
+|-----------|----------|-----------|
+| 统一接入、屏蔽供应商差异 | 消息体模板渲染 | 一旦理解 body 语义，就变成"消息编排平台"，职责膨胀 |
+| At-least-once 可靠投递 | Exactly-once 精确一次 | 需外部系统配合，协调代价极高，不是本系统该解的问题 |
+| 重试 + 死信 + 人工介入 | 严格有序投递 | 有序=单线程=吞吐暴跌，多数场景无强顺序需求 |
+| 供应商配置管理 | OAuth token 生命周期管理 | 超出边界，增加安全责任面 |
+| 投递状态可查 | 外部 API 返回值解析与回调 | 需求明确"不关心返回值" |
+
+**划线原则**：如果一个功能的加入会把系统从"投递网关"变成另一种系统，就不做。
+
+---
+
+## 2. 识别与管理复杂度
+
+### 2.1 复杂度来源分析
+
+| 潜在复杂度 | 是否在 V1 处理 | 管理策略 |
+|-----------|---------------|---------|
+| 不同供应商格式差异 | ✅ 处理 | Body 透传，系统不理解内容，由调用方组装 |
+| 外部系统不可用 | ✅ 处理 | 指数退避 + 最大重试次数 + DEAD 状态兜底 |
+| 进程崩溃导致任务丢失 | ✅ 处理 | DB 持久化 + EXECUTING 超时自动恢复 |
+| 重复投递 | ✅ 处理 | taskId 唯一约束做幂等 |
+| 分布式协调（多实例抢锁） | ❌ 推迟 | 当前量级单实例足够，不引入这层复杂度 |
+| 消息堆积/背压 | ❌ 推迟 | 120TPS 峰值远未到 DB 瓶颈 |
+| 供应商级熔断 | ❌ 推迟 | 死信机制已能兜住，熔断配置调优本身也是复杂度 |
+
+### 2.2 我的复杂度管理原则
+
+> **能用数据证明不需要的东西，就不加。**
+
+日均百万通知 ≈ 12 TPS，峰值按 10 倍估算 ≈ 120 TPS。这个数字决定了：
+- 不需要 MQ（DB 轮询延迟 <100ms，够用）
+- 不需要多实例（单机处理绑绑有余）
+- 不需要分布式锁（没有竞争者）
+- 不需要分库分表（单表一年才 3.6 亿行，按月归档后压力可控）
+
+### 2.3 演进路径（带触发条件）
+
+```
+       V1 (当前)              V1.5                    V2
+┌─────────────────┐   ┌───────────────┐   ┌──────────────────┐
+│ DB 队列          │   │ 多实例 + 行锁  │   │ MQ + Worker 集群  │
+│ 单实例           │──▶│ 供应商熔断      │──▶│ 分库分表          │
+│ 进程内调度       │   │ 监控告警        │   │ 优先级队列        │
+└─────────────────┘   └───────────────┘   └──────────────────┘
 ```
 
-启动后：
-- 服务端口：`http://localhost:8080`
-- H2 控制台：`http://localhost:8080/h2-console`（JDBC URL: `jdbc:h2:mem:notification`）
-- Mock 供应商服务：`http://localhost:9090`（自动启动）
+| 触发条件 | 演进动作 |
+|---------|---------|
+| DB 轮询延迟 > 1s | 引入 MQ |
+| 需要零宕机投递 | 多实例 + 行锁抢占 |
+| 单表行数 > 5000万 | 分表或按时间归档 |
+| 某供应商连续 N 条全失败 | 加供应商级熔断 |
 
-### 预置供应商
+---
 
-启动时会自动创建以下 mock 供应商配置：
+## 3. 核心设计
 
-| supplierCode | 行为 | Mock 端点 |
-|---|---|---|
-| `ad_platform` | 始终成功 (200) | `/callback/success` |
-| `crm_system` | 30% 失败率 | `/callback/flaky` |
-| `inventory_service` | 始终成功 (200) | `/callback/success` |
-| `failing_service` | 始终失败 (503) | `/callback/fail` |
+### 3.1 架构图
 
-## API 使用示例
+```
+┌─────────────┐     ┌──────────────────────────────────────────┐
+│  业务系统    │────▶│          Notification Gateway             │
+└─────────────┘     │                                          │
+                    │  ┌──────────┐   ┌───────────────────┐   │
+                    │  │ REST API │   │  Scheduler Worker │   │
+                    │  │ (接收层)  │   │  (投递层)          │   │
+                    │  └─────┬────┘   └────────┬──────────┘   │
+                    │        ▼                  ▼              │
+                    │  ┌─────────────────────────────┐        │
+                    │  │     H2 / MySQL (任务表)       │        │
+                    │  └─────────────────────────────┘        │
+                    └──────────────────────────────────────────┘
+                                      │
+                                      ▼
+                    ┌─────────────────────────────────┐
+                    │     外部供应商 API (HTTPS)        │
+                    └─────────────────────────────────┘
+```
 
-### 提交通知
+### 3.2 状态机
+
+```
+PENDING ──(Worker拾取)──▶ EXECUTING ──(成功)──▶ SUCCESS
+                              │
+                          (失败)
+                              │
+                     ┌────────┴────────┐
+                     ▼                 ▼
+              (未达重试上限)       (超出上限)
+                     │                 │
+                     ▼                 ▼
+                  PENDING            DEAD
+              (退避后重调度)      (等待人工介入)
+```
+
+### 3.3 重试策略
+
+```
+间隔 = min(10s × 2^重试次数, 3600s)
+实际：10s → 20s → 40s → 80s → 160s → ... → 最大1小时
+默认上限：5 次
+```
+
+### 3.4 技术选型
+
+| 组件 | 选择 | 理由 |
+|------|------|------|
+| 框架 | Spring Boot 3.4 | 团队技术栈，生态成熟 |
+| 数据库 | H2 (开发) / MySQL (生产) | V1 零外部依赖，可本地一键运行 |
+| HTTP Client | Spring WebClient | 非阻塞，适合大量外部调用 |
+| 调度 | @Scheduled + 线程池 | 单实例内够用 |
+
+---
+
+## 4. 本地运行
 
 ```bash
+# 前置：JDK 17+, Maven 3.8+
+mvn spring-boot:run
+
+# 提交通知
 curl -X POST http://localhost:8080/api/v1/notifications \
   -H "Content-Type: application/json" \
-  -d '{
-    "taskId": "order-12345-notify",
-    "supplierCode": "ad_platform",
-    "body": "{\"event\":\"user_registered\",\"userId\":\"u_001\"}"
-  }'
-```
+  -d '{"taskId":"order-001","supplierCode":"ad_platform","body":"{\"event\":\"signup\"}"}'
 
-### 查询状态
+# 查状态
+curl http://localhost:8080/api/v1/notifications/order-001
 
-```bash
-curl http://localhost:8080/api/v1/notifications/order-12345-notify
-```
-
-### 批量提交
-
-```bash
-curl -X POST http://localhost:8080/api/v1/notifications/batch \
-  -H "Content-Type: application/json" \
-  -d '{
-    "notifications": [
-      {"taskId": "batch-001", "supplierCode": "ad_platform", "body": "{\"event\":\"a\"}"},
-      {"taskId": "batch-002", "supplierCode": "crm_system", "body": "{\"event\":\"b\"}"}
-    ]
-  }'
-```
-
-### 查看统计
-
-```bash
+# 看统计
 curl http://localhost:8080/api/v1/stats
-```
 
-### 重试死信任务
-
-```bash
-curl -X POST http://localhost:8080/api/v1/notifications/dead/retry
-```
-
-## 运行测试
-
-```bash
+# 跑测试（20个，全通过）
 mvn test
 ```
 
-## 项目结构
-
-```
-src/main/java/com/rcTxx/notification/
-├── NotificationGatewayApplication.java   # 启动类
-├── controller/
-│   ├── NotificationController.java       # 通知 API
-│   ├── SupplierConfigController.java     # 供应商配置 API
-│   ├── StatsController.java             # 统计 API
-│   ├── GlobalExceptionHandler.java       # 全局异常处理
-│   └── dto/                             # 请求/响应 DTO
-├── model/
-│   ├── NotificationTask.java            # 通知任务实体
-│   ├── TaskStatus.java                  # 状态枚举
-│   └── SupplierConfig.java             # 供应商配置实体
-├── repository/                          # JPA 数据访问
-├── service/
-│   ├── NotificationService.java         # 核心业务逻辑
-│   └── RetryStrategy.java              # 指数退避策略
-├── client/
-│   └── HttpDeliveryClient.java          # HTTP 投递客户端
-├── worker/
-│   └── NotificationWorker.java          # 轮询调度 Worker
-└── config/
-    └── MockSupplierServer.java          # Mock 外部供应商（开发用）
-```
-
-## 设计要点
-
-- **投递语义**：At-least-once（至少一次）
-- **任务队列**：MySQL/H2 表轮询（V1 不引入 MQ）
-- **重试策略**：指数退避（10s → 20s → 40s → 80s → 160s），上限 1h
-- **幂等**：taskId 唯一约束，重复提交返回已有任务
-- **故障恢复**：EXECUTING 状态超过 5 分钟自动重置为 PENDING
+启动后自动创建 4 个 Mock 供应商（成功/30%失败/始终失败/慢响应），无需任何外部服务。
